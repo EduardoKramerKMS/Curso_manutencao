@@ -5,28 +5,27 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.SqlClient;
  
 var builder = WebApplication.CreateBuilder(args);
-var connStr = builder.Configuration.GetConnectionString("Escola");   // ← nova
+var connStr = builder.Configuration.GetConnectionString("Escola");   
  
 // Login por cookie
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(o =>
     {
         o.Cookie.Name = "curso.auth";
-        o.Cookie.HttpOnly = true;                                   // JavaScript não lê o cookie
-        o.Cookie.SameSite = SameSiteMode.Strict;                    // protege contra pedidos vindos de outros sites
-        o.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;   // com HTTPS publicado: Always
+        o.Cookie.HttpOnly = true;                                   
+        o.Cookie.SameSite = SameSiteMode.Strict;                    
+        o.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;   
         o.ExpireTimeSpan = TimeSpan.FromHours(8);
         o.SlidingExpiration = true;
         o.Events.OnRedirectToLogin = ctx => { ctx.Response.StatusCode = 401; return Task.CompletedTask; };
         o.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
-                o.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
 
-        // a cada acesso, confere se o usuário ainda existe, está ativo e mantém o mesmo perfil
+        
         o.Events.OnValidatePrincipal = async ctx =>
         {
             var p = ctx.HttpContext.Request.Path;
             if (!p.StartsWithSegments("/api") && !(p.Value ?? "").EndsWith(".html", StringComparison.OrdinalIgnoreCase))
-                return;   // CSS, JS e imagens não precisam desta conferência
+                return;   
 
             int.TryParse(ctx.Principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var uid);
             await using var con = new SqlConnection(connStr);
@@ -58,6 +57,9 @@ static AlunoDto Ler(SqlDataReader rd) => new(
     rd.IsDBNull(2) ? 0 : rd.GetInt32(2),
     rd.IsDBNull(3) ? "" : rd.GetString(3),
     rd.GetBoolean(4));
+
+// Lê um número inteiro de qualquer tipo numérico do SQL (INT, SMALLINT, DECIMAL...); NULL vira 0
+static int Inteiro(SqlDataReader rd, int i) => rd.IsDBNull(i) ? 0 : Convert.ToInt32(rd.GetValue(i));
  
 static string? Validar(AlunoEntrada a)
 {
@@ -73,9 +75,37 @@ async Task<SqlConnection> Abrir()
     await con.OpenAsync();
     return con;
 }
+
+// Chama a procedure sp_MatricularAluno. Devolve o Id da matrícula ou a mensagem de erro.
+async Task<(int? Id, string? Erro)> Matricular(int alunoId, int cursoId)
+{
+    try
+    {
+        await using var con = await Abrir();
+        await using var cmd = new SqlCommand("dbo.sp_MatricularAluno", con)
+        { CommandType = System.Data.CommandType.StoredProcedure };
+        cmd.Parameters.AddWithValue("@AlunoId", alunoId);
+        cmd.Parameters.AddWithValue("@CursoId", cursoId);
+        await using var rd = await cmd.ExecuteReaderAsync();
+        await rd.ReadAsync();
+        return (rd.GetInt32(0), null);
+    }
+    catch (SqlException ex) when (ex.Number is >= 50001 and <= 50004)
+    {
+        return (null, ex.Message);   // "Curso sem vagas disponíveis." etc.
+    }
+}
+
+// Como só existe um curso por enquanto, usa o primeiro quando a tela não informa
+async Task<int?> CursoPadrao()
+{
+    await using var con = await Abrir();
+    await using var cmd = new SqlCommand("SELECT TOP 1 Id FROM Curso ORDER BY Id", con);
+    var r = await cmd.ExecuteScalarAsync();
+    return r == null ? null : (int)r;
+}
  
-// ===== Criar usuário pelo terminal (usado para o primeiro administrador) =====
-// Uso: dotnet run -- criar-usuario
+
 if (args.Length == 1 && args[0] == "criar-usuario")
 {
     Console.Write("Nome: ");
@@ -112,7 +142,7 @@ if (args.Length == 1 && args[0] == "criar-usuario")
     return;
 }
  
-// ===== Porteiro: tudo exige login, menos a tela de login e a rota de login =====
+//  Porteiro: tudo exige login, menos a tela de login e a rota de login 
 app.UseAuthentication();
 app.UseAuthorization();
  
@@ -135,9 +165,9 @@ app.Use(async (ctx, next) =>
     await next();
 });
  
-app.UseStaticFiles();   // serve as páginas da pasta wwwroot
+app.UseStaticFiles();   
  
-// Abre direto na tela de login
+
 app.MapGet("/", () => Results.Redirect("/login.html"));
  
 // ===== LOGIN =====
@@ -168,8 +198,7 @@ app.MapPost("/api/login", async (LoginEntrada e, HttpContext ctx) =>
  
     if (!ok)
     {
-        await Task.Delay(700);   // atrapalha quem tenta adivinhar senhas em sequência
-        // mesma mensagem para "e-mail não existe" e "senha errada"
+        await Task.Delay(700);   
         return Results.Json("E-mail ou senha incorretos.", statusCode: 401);
     }
  
@@ -193,7 +222,7 @@ app.MapPost("/api/logout", async (HttpContext ctx) =>
     return Results.NoContent();
 });
  
-// ===== QUEM ESTÁ LOGADO =====
+
 app.MapGet("/api/eu", (ClaimsPrincipal u) =>
     Results.Ok(new
     {
@@ -202,7 +231,7 @@ app.MapGet("/api/eu", (ClaimsPrincipal u) =>
         perfil = u.FindFirst(ClaimTypes.Role)?.Value
     }));
  
-// ===== CADASTRAR USUÁRIO (só administrador) =====
+
 app.MapPost("/api/usuarios", async (UsuarioEntrada u, ClaimsPrincipal quem) =>
 {
     if (!quem.IsInRole("Admin"))
@@ -256,21 +285,45 @@ app.MapGet("/api/alunos/{id:int}", async (int id) =>
 });
  
 // CADASTRAR
+// Agora a matrícula é criada pela procedure sp_MatricularAluno (valida vagas e duplicidade)
 app.MapPost("/api/alunos", async (AlunoEntrada a) =>
 {
     var erro = Validar(a);
     if (erro != null) return Results.BadRequest(erro);
- 
-    await using var con = await Abrir();
-    await using var cmd = new SqlCommand(@"
+
+    // 1) cadastra o aluno sempre como NÃO matriculado (quem marca é a procedure)
+    int novoId;
+    await using (var con = await Abrir())
+    await using (var cmd = new SqlCommand(@"
         INSERT INTO Aluno (Nome, Idade, Serie, Matriculado)
         OUTPUT INSERTED.Id
-        VALUES (@nome, @idade, @serie, @mat)", con);
-    cmd.Parameters.AddWithValue("@nome", a.Nome.Trim());
-    cmd.Parameters.AddWithValue("@idade", a.Idade);
-    cmd.Parameters.AddWithValue("@serie", a.Serie);
-    cmd.Parameters.AddWithValue("@mat", a.Matriculado);
-    int novoId = (int)(await cmd.ExecuteScalarAsync())!;
+        VALUES (@nome, @idade, @serie, 0)", con))
+    {
+        cmd.Parameters.AddWithValue("@nome", a.Nome.Trim());
+        cmd.Parameters.AddWithValue("@idade", a.Idade);
+        cmd.Parameters.AddWithValue("@serie", a.Serie);
+        novoId = (int)(await cmd.ExecuteScalarAsync())!;
+    }
+
+    // 2) se marcou "matriculado", cria a matrícula pela procedure
+    if (a.Matriculado)
+    {
+        var cursoId = a.CursoId ?? await CursoPadrao();
+        var erroMat = cursoId == null
+            ? "Nenhum curso cadastrado."
+            : (await Matricular(novoId, cursoId.Value)).Erro;
+
+        if (erroMat != null)
+        {
+            // desfaz o cadastro para não sobrar aluno "pela metade"
+            await using var con = await Abrir();
+            await using var del = new SqlCommand("DELETE FROM Aluno WHERE Id = @id", con);
+            del.Parameters.AddWithValue("@id", novoId);
+            await del.ExecuteNonQueryAsync();
+            return Results.BadRequest(erroMat);
+        }
+    }
+
     return Results.Created($"/api/alunos/{novoId}", new { id = novoId });
 });
  
@@ -345,7 +398,7 @@ app.MapGet("/api/inicio", async () =>
         new ResumoDto(total, matriculados, total - matriculados),
         recentes));
 });
-// LISTAR USUÁRIOS (só administrador). Nunca devolve a senha nem o hash.
+
 app.MapGet("/api/usuarios", async (ClaimsPrincipal quem) =>
 {
     if (!quem.IsInRole("Admin"))
@@ -363,7 +416,7 @@ app.MapGet("/api/usuarios", async (ClaimsPrincipal quem) =>
     return Results.Ok(lista);
 });
 
-// EXCLUIR USUÁRIO (só administrador)
+
 app.MapDelete("/api/usuarios/{id:int}", async (int id, ClaimsPrincipal quem) =>
 {
     if (!quem.IsInRole("Admin"))
@@ -373,7 +426,7 @@ app.MapDelete("/api/usuarios/{id:int}", async (int id, ClaimsPrincipal quem) =>
         return Results.BadRequest("Você não pode excluir o seu próprio usuário.");
 
     await using var con = await Abrir();
-    // não apaga o último administrador ativo
+    
     await using var cmd = new SqlCommand(@"
         DELETE FROM Usuario
         WHERE Id = @id
@@ -382,7 +435,7 @@ app.MapDelete("/api/usuarios/{id:int}", async (int id, ClaimsPrincipal quem) =>
     cmd.Parameters.AddWithValue("@id", id);
     if (await cmd.ExecuteNonQueryAsync() > 0) return Results.NoContent();
 
-    // nada foi apagado: o usuário não existe, ou era o último administrador
+ 
     await using var chk = new SqlCommand("SELECT COUNT(*) FROM Usuario WHERE Id = @id", con);
     chk.Parameters.AddWithValue("@id", id);
     return (int)(await chk.ExecuteScalarAsync())! == 0
@@ -437,7 +490,7 @@ app.MapPost("/api/cursos/{id:int}/aulas", async (int id, AulaEntrada a) =>
     }
 });
 
-// alunos matriculados no curso da aula, com a presença já registrada (se houver)
+
 app.MapGet("/api/aulas/{id:int}/presencas", async (int id) =>
 {
     var lista = new List<PresencaDto>();
@@ -458,7 +511,7 @@ app.MapGet("/api/aulas/{id:int}/presencas", async (int id) =>
     return Results.Ok(lista);
 });
 
-// salva a lista inteira de uma vez (tudo ou nada)
+
 app.MapPut("/api/aulas/{id:int}/presencas", async (int id, List<PresencaEntrada> itens) =>
 {
     if (itens.Count == 0) return Results.BadRequest("Nenhum aluno para registrar.");
@@ -494,12 +547,71 @@ app.MapPut("/api/aulas/{id:int}/presencas", async (int id, List<PresencaEntrada>
     }
 });
 
+// ===== VAGAS (view vw_VagasCurso) =====
+app.MapGet("/api/cursos/vagas", async () =>
+{
+    var lista = new List<VagasDto>();
+    await using var con = await Abrir();
+    await using var cmd = new SqlCommand(@"
+        SELECT CursoId, Curso, CargaHoraria, Vagas, Matriculados, VagasLivres
+        FROM dbo.vw_VagasCurso ORDER BY Curso", con);
+    await using var rd = await cmd.ExecuteReaderAsync();
+    while (await rd.ReadAsync())
+        lista.Add(new VagasDto(Inteiro(rd, 0), rd.GetString(1),
+            Inteiro(rd, 2), Inteiro(rd, 3), Inteiro(rd, 4), Inteiro(rd, 5)));
+    return Results.Ok(lista);
+});
+
+// ===== FREQUÊNCIA (view vw_FrequenciaAluno) =====
+app.MapGet("/api/cursos/{id:int}/frequencia", async (int id) =>
+{
+    var lista = new List<FrequenciaDto>();
+    await using var con = await Abrir();
+    await using var cmd = new SqlCommand(@"
+        SELECT MatriculaId, Aluno, Serie, TotalAulas, Presencas, Faltas, PercentualPresenca
+        FROM dbo.vw_FrequenciaAluno WHERE CursoId = @c ORDER BY Aluno", con);
+    cmd.Parameters.AddWithValue("@c", id);
+    await using var rd = await cmd.ExecuteReaderAsync();
+    while (await rd.ReadAsync())
+        lista.Add(new FrequenciaDto(rd.GetInt32(0), rd.GetString(1),
+            rd.IsDBNull(2) ? "" : rd.GetString(2),
+            Inteiro(rd, 3), Inteiro(rd, 4), Inteiro(rd, 5), rd.GetDecimal(6)));
+    return Results.Ok(lista);
+});
+
+// ===== MATRICULAR (procedure sp_MatricularAluno) =====
+app.MapPost("/api/matriculas", async (MatriculaEntrada m) =>
+{
+    var (id, erro) = await Matricular(m.AlunoId, m.CursoId);
+    return erro != null
+        ? Results.BadRequest(erro)
+        : Results.Created($"/api/matriculas/{id}", new { id });
+});
+
+// ===== BAIXA FREQUÊNCIA (procedure sp_AlunosBaixaFrequencia) =====
+// Exemplo: /api/cursos/1/baixa-frequencia?minimo=50  (sem "minimo" usa 75%)
+app.MapGet("/api/cursos/{id:int}/baixa-frequencia", async (int id, decimal? minimo) =>
+{
+    var lista = new List<BaixaFrequenciaDto>();
+    await using var con = await Abrir();
+    await using var cmd = new SqlCommand("dbo.sp_AlunosBaixaFrequencia", con)
+    { CommandType = System.Data.CommandType.StoredProcedure };
+    cmd.Parameters.AddWithValue("@CursoId", id);
+    if (minimo.HasValue) cmd.Parameters.AddWithValue("@MinimoPercentual", minimo.Value);
+    await using var rd = await cmd.ExecuteReaderAsync();
+    while (await rd.ReadAsync())
+        lista.Add(new BaixaFrequenciaDto(rd.GetString(0),
+            rd.IsDBNull(1) ? "" : rd.GetString(1),
+            Inteiro(rd, 2), Inteiro(rd, 3), Inteiro(rd, 4), rd.GetDecimal(5)));
+    return Results.Ok(lista);
+});
+
 app.Run();
  
 
  
 record AlunoDto(int Id, string Nome, int Idade, string Serie, bool Matriculado);
-record AlunoEntrada(string Nome, int Idade, string Serie, bool Matriculado);
+record AlunoEntrada(string Nome, int Idade, string Serie, bool Matriculado, int? CursoId = null);
 record ResumoDto(int Total, int Matriculados, int NaoMatriculados);
 record AlunoRecente(string Nome, string Serie, bool Matriculado);
 record InicioDto(ResumoDto Resumo, List<AlunoRecente> Recentes);
@@ -511,4 +623,7 @@ record AulaDto(int Id, string DataAula, string Tema);
 record AulaEntrada(string Data, string? Tema);
 record PresencaDto(int MatriculaId, string Aluno, bool? Presente);
 record PresencaEntrada(int MatriculaId, bool Presente);
- 
+record MatriculaEntrada(int AlunoId, int CursoId);
+record VagasDto(int CursoId, string Curso, int CargaHoraria, int Vagas, int Matriculados, int VagasLivres);
+record FrequenciaDto(int MatriculaId, string Aluno, string Serie, int TotalAulas, int Presencas, int Faltas, decimal PercentualPresenca);
+record BaixaFrequenciaDto(string Aluno, string Serie, int TotalAulas, int Presencas, int Faltas, decimal PercentualPresenca);

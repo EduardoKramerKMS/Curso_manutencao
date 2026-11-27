@@ -9,13 +9,71 @@
   <link rel="stylesheet" href="/css/consultar.css">
   <script src="/js/auth.js"></script>
   <style>
-    .filtros-presenca { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 16px; }
-    .filtros-presenca .campo { flex: 1; min-width: 240px; }
-    .nova-aula { display: none; gap: 12px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 16px; }
-    .nova-aula.mostrar { display: flex; }
-    .nova-aula .campo { flex: 1; min-width: 180px; }
-    td.marca-presenca { text-align: center; width: 140px; }
-    td.marca-presenca input { width: 20px; height: 20px; accent-color: #2563eb; cursor: pointer; }
+    .contagem {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+
+    .contagem .item {
+      padding: 10px 16px;
+      border-radius: 10px;
+      background: #1a2540;
+      font-weight: 600;
+    }
+
+    /* verde */
+    .contagem .presentes {
+      color: #4ade80;
+    }
+
+    /* vermelho */
+    .contagem .faltas {
+      color: #f87171;
+    }
+
+    .filtros-presenca {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      margin-bottom: 16px;
+    }
+
+    .filtros-presenca .campo {
+      flex: 1;
+      min-width: 240px;
+    }
+
+    .nova-aula {
+      display: none;
+      gap: 12px;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      margin-bottom: 16px;
+    }
+
+    .nova-aula.mostrar {
+      display: flex;
+    }
+
+    .nova-aula .campo {
+      flex: 1;
+      min-width: 180px;
+    }
+
+    td.marca-presenca {
+      text-align: center;
+      width: 140px;
+    }
+
+    td.marca-presenca input {
+      width: 20px;
+      height: 20px;
+      accent-color: #2563eb;
+      cursor: pointer;
+    }
   </style>
 </head>
 
@@ -89,6 +147,12 @@
       </section>
 
       <section class="cartao lista" style="margin-top:24px">
+        <div class="contagem">
+          <span class="item presentes">Presentes: <span id="n-presentes">0</span></span>
+          <span class="item faltas">Faltaram: <span id="n-faltaram">0</span></span>
+          <span class="item">Total: <span id="n-total">0</span></span>
+        </div>
+
         <div class="tabela-rolagem">
           <table>
             <thead>
@@ -158,13 +222,21 @@
       tr.appendChild(td);
       corpo.appendChild(tr);
       $('info').textContent = '';
+      $('n-presentes').textContent = 0;
+      $('n-faltaram').textContent = 0;
+      $('n-total').textContent = 0;
       $('salvar').disabled = true;
     }
 
     function resumo() {
       const caixas = [...corpo.querySelectorAll('input[type=checkbox]')];
       const presentes = caixas.filter(c => c.checked).length;
-      $('info').textContent = presentes + ' presentes de ' + caixas.length + ' alunos';
+      const faltaram = caixas.length - presentes;
+
+      $('n-presentes').textContent = presentes;
+      $('n-faltaram').textContent = faltaram;
+      $('n-total').textContent = caixas.length;
+      $('info').textContent = presentes + ' presentes e ' + faltaram + ' faltaram de ' + caixas.length + ' alunos';
     }
 
     async function carregarCursos() {
