@@ -49,23 +49,48 @@ var app = builder.Build();
 string cs = builder.Configuration.GetConnectionString("Escola")!;
 var hasher = new PasswordHasher<string>();
  
-const string Colunas = "Id, Nome, Idade, Serie, Matriculado";
+// A idade vem da function dbo.fn_CalcularIdade quando o aluno tem DataNascimento;
+// se não tem (alunos antigos), usa a Idade gravada na tabela.
+const string Colunas = "Id, Nome, COALESCE(dbo.fn_CalcularIdade(DataNascimento), Idade) AS Idade, Serie, Matriculado, DataNascimento";
  
 static AlunoDto Ler(SqlDataReader rd) => new(
     rd.GetInt32(0),
     rd.GetString(1),
     rd.IsDBNull(2) ? 0 : rd.GetInt32(2),
     rd.IsDBNull(3) ? "" : rd.GetString(3),
-    rd.GetBoolean(4));
+    rd.GetBoolean(4),
+    rd.IsDBNull(5) ? null : DateOnly.FromDateTime(rd.GetDateTime(5)).ToString("yyyy-MM-dd"));
 
 // Lê um número inteiro de qualquer tipo numérico do SQL (INT, SMALLINT, DECIMAL...); NULL vira 0
 static int Inteiro(SqlDataReader rd, int i) => rd.IsDBNull(i) ? 0 : Convert.ToInt32(rd.GetValue(i));
+
+// Mesma lógica da function fn_CalcularIdade do SQL: desconta 1 ano se ainda não fez aniversário
+static int CalcularIdade(DateOnly nasc)
+{
+    var hoje = DateOnly.FromDateTime(DateTime.Today);
+    var idade = hoje.Year - nasc.Year;
+    if (nasc > hoje.AddYears(-idade)) idade--;
+    return idade;
+}
+
+// Converte o texto da tela (yyyy-MM-dd) para o valor do SQL; vazio ou inválido vira NULL
+static object ParaSql(string? texto) =>
+    DateOnly.TryParse(texto, out var d) ? d.ToDateTime(TimeOnly.MinValue) : DBNull.Value;
  
 static string? Validar(AlunoEntrada a)
 {
     if (string.IsNullOrWhiteSpace(a.Nome) || a.Nome.Trim().Length < 3) return "Informe o nome completo.";
-    if (a.Idade < 5 || a.Idade > 100) return "Idade entre 5 e 100.";
     if (string.IsNullOrWhiteSpace(a.Serie)) return "Escolha a série.";
+
+    // Se veio data de nascimento, ela manda; senão vale a idade digitada
+    if (!string.IsNullOrWhiteSpace(a.DataNascimento))
+    {
+        if (!DateOnly.TryParse(a.DataNascimento, out var d)) return "Data de nascimento inválida.";
+        var idade = CalcularIdade(d);
+        if (idade < 5 || idade > 100) return "Data de nascimento fora do esperado (idade entre 5 e 100).";
+    }
+    else if (a.Idade < 5 || a.Idade > 100) return "Idade entre 5 e 100.";
+
     return null;
 }
  
@@ -76,7 +101,10 @@ async Task<SqlConnection> Abrir()
     return con;
 }
 
-// Chama a procedure sp_MatricularAluno. Devolve o Id da matrícula ou a mensagem de erro.
+// Chama a procedure sp_MatricularAluno. Devolve o Id da matrícula ou a mensagem de erro, aqui esta a funciona como uma ponte entre o seu código C# e o banco de dados SQL Server para matricular um aluno em um curso. 
+// Em vez de fazer o INSERT direto pelo C#, ela manda o banco executar a Stored Procedure
+// sp_MatricularAluno, que já contém toda a lógica de validação (vagas, duplicidade, etc.).
+//first procedure
 async Task<(int? Id, string? Erro)> Matricular(int alunoId, int cursoId)
 {
     try
@@ -292,20 +320,23 @@ app.MapPost("/api/alunos", async (AlunoEntrada a) =>
     if (erro != null) return Results.BadRequest(erro);
 
     // 1) cadastra o aluno sempre como NÃO matriculado (quem marca é a procedure)
+    //    Se veio DataNascimento, a Idade gravada é calculada pela function fn_CalcularIdade
     int novoId;
     await using (var con = await Abrir())
     await using (var cmd = new SqlCommand(@"
-        INSERT INTO Aluno (Nome, Idade, Serie, Matriculado)
+        INSERT INTO Aluno (Nome, Idade, Serie, DataNascimento, Matriculado)
         OUTPUT INSERTED.Id
-        VALUES (@nome, @idade, @serie, 0)", con))
+        VALUES (@nome, COALESCE(dbo.fn_CalcularIdade(@dn), @idade), @serie, @dn, 0)", con))
     {
         cmd.Parameters.AddWithValue("@nome", a.Nome.Trim());
         cmd.Parameters.AddWithValue("@idade", a.Idade);
         cmd.Parameters.AddWithValue("@serie", a.Serie);
+        cmd.Parameters.Add("@dn", System.Data.SqlDbType.Date).Value = ParaSql(a.DataNascimento);
         novoId = (int)(await cmd.ExecuteScalarAsync())!;
     }
 
-    // 2) se marcou "matriculado", cria a matrícula pela procedure
+    // 2) se marcou "matriculado", cria a matrícula pela procedure 
+    //Aqui ela cria a matriucla por aqui evitando que o aluno fique cadastrado mas sem matrícula, caso dê erro na matrícula
     if (a.Matriculado)
     {
         var cursoId = a.CursoId ?? await CursoPadrao();
@@ -328,6 +359,7 @@ app.MapPost("/api/alunos", async (AlunoEntrada a) =>
 });
  
 // EDITAR
+// Se a tela não enviar a data, a DataNascimento que já estava gravada é mantida (não é apagada)
 app.MapPut("/api/alunos/{id:int}", async (int id, AlunoEntrada a) =>
 {
     var erro = Validar(a);
@@ -335,13 +367,19 @@ app.MapPut("/api/alunos/{id:int}", async (int id, AlunoEntrada a) =>
  
     await using var con = await Abrir();
     await using var cmd = new SqlCommand(@"
-        UPDATE Aluno SET Nome = @nome, Idade = @idade, Serie = @serie, Matriculado = @mat
+        UPDATE Aluno
+        SET Nome = @nome,
+            Idade = COALESCE(dbo.fn_CalcularIdade(COALESCE(@dn, DataNascimento)), @idade),
+            Serie = @serie,
+            DataNascimento = COALESCE(@dn, DataNascimento),
+            Matriculado = @mat
         WHERE Id = @id", con);
     cmd.Parameters.AddWithValue("@id", id);
     cmd.Parameters.AddWithValue("@nome", a.Nome.Trim());
     cmd.Parameters.AddWithValue("@idade", a.Idade);
     cmd.Parameters.AddWithValue("@serie", a.Serie);
     cmd.Parameters.AddWithValue("@mat", a.Matriculado);
+    cmd.Parameters.Add("@dn", System.Data.SqlDbType.Date).Value = ParaSql(a.DataNascimento);
     int linhas = await cmd.ExecuteNonQueryAsync();
     return linhas == 0 ? Results.NotFound("Aluno não encontrado.") : Results.NoContent();
 });
@@ -548,6 +586,8 @@ app.MapPut("/api/aulas/{id:int}/presencas", async (int id, List<PresencaEntrada>
 });
 
 // ===== VAGAS (view vw_VagasCurso) =====
+//entregar ao front-end um painel resumido com a lotação de cada curso (quantas vagas existem no total, quantos alunos já estão matriculados e quantas vagas ainda sobram).
+//Ela retorna uma lista de objetos VagasDto, cada um representando um curso com suas informações de vagas e matrículas.
 app.MapGet("/api/cursos/vagas", async () =>
 {
     var lista = new List<VagasDto>();
@@ -563,6 +603,8 @@ app.MapGet("/api/cursos/vagas", async () =>
 });
 
 // ===== FREQUÊNCIA (view vw_FrequenciaAluno) =====
+//para entregar um boletim completo de presença de todos os alunos matriculados em um curso específico.
+// Para isso que serve essa view, que calcula a frequência de cada aluno com base nas presenças e faltas registradas nas aulas do curso. A rota retorna uma lista de objetos FrequenciaDto, cada um representando um aluno com suas informações de frequência.
 app.MapGet("/api/cursos/{id:int}/frequencia", async (int id) =>
 {
     var lista = new List<FrequenciaDto>();
@@ -580,16 +622,21 @@ app.MapGet("/api/cursos/{id:int}/frequencia", async (int id) =>
 });
 
 // ===== MATRICULAR (procedure sp_MatricularAluno) =====
+// edido do front-end para vincular um aluno a um curso e delega o trabalho pesado para a procedure
+//procedure
 app.MapPost("/api/matriculas", async (MatriculaEntrada m) =>
 {
     var (id, erro) = await Matricular(m.AlunoId, m.CursoId);
     return erro != null
         ? Results.BadRequest(erro)
         : Results.Created($"/api/matriculas/{id}", new { id });
-});
+}); 
+
 
 // ===== BAIXA FREQUÊNCIA (procedure sp_AlunosBaixaFrequencia) =====
-// Exemplo: /api/cursos/1/baixa-frequencia?minimo=50  (sem "minimo" usa 75%)
+//procedure
+//Essa rota serve para gerar uma lista de alerta com os alunos que estão faltando demais em um determinado curso: 
+//ultima procedure, que chama a procedure sp_AlunosBaixaFrequencia, que retorna os alunos com baixa frequência em um curso específico.
 app.MapGet("/api/cursos/{id:int}/baixa-frequencia", async (int id, decimal? minimo) =>
 {
     var lista = new List<BaixaFrequenciaDto>();
@@ -610,8 +657,8 @@ app.Run();
  
 
  
-record AlunoDto(int Id, string Nome, int Idade, string Serie, bool Matriculado);
-record AlunoEntrada(string Nome, int Idade, string Serie, bool Matriculado, int? CursoId = null);
+record AlunoDto(int Id, string Nome, int Idade, string Serie, bool Matriculado, string? DataNascimento = null);
+record AlunoEntrada(string Nome, int Idade, string Serie, bool Matriculado, int? CursoId = null, string? DataNascimento = null);
 record ResumoDto(int Total, int Matriculados, int NaoMatriculados);
 record AlunoRecente(string Nome, string Serie, bool Matriculado);
 record InicioDto(ResumoDto Resumo, List<AlunoRecente> Recentes);

@@ -27,7 +27,6 @@
             <circle cx="9" cy="8" r="4" />
             <path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6" />
           </svg>Alunos</a>
-        </a>
         <div class="submenu">
           <a href="adicionar.html">Adicionar Aluno</a>
           <a href="editar.html">Editar Aluno</a>
@@ -74,9 +73,9 @@
               <div class="msg-erro" id="erro-nome"></div>
             </div>
             <div>
-              <label for="idade">Idade</label>
-              <input type="number" id="idade" min="5" max="100">
-              <div class="msg-erro" id="erro-idade"></div>
+              <label for="dataNascimento">Data de nascimento</label>
+              <input type="date" id="dataNascimento">
+              <div class="msg-erro" id="erro-dataNascimento"></div>
             </div>
           </div>
 
@@ -163,9 +162,20 @@
       return !texto;
     }
 
+    function calcularIdade(dataStr) {
+      const [ano, mes, dia] = dataStr.split('-').map(Number);
+      const hoje = new Date();
+      let idade = hoje.getFullYear() - ano;
+      const mesAtual = hoje.getMonth() + 1;
+      if (mesAtual < mes || (mesAtual === mes && hoje.getDate() < dia)) {
+        idade--;
+      }
+      return idade;
+    }
+
     function preencher(a) {
       $('nome').value = a.nome;
-      $('idade').value = a.idade || '';
+      $('dataNascimento').value = a.dataNascimento || '';
 
       // se a série salva não estiver na lista, cria a opção (nunca fica em branco)
       if (a.serie && ![...$('serie').options].some(o => o.value === a.serie)) {
@@ -174,16 +184,24 @@
       $('serie').value = a.serie || '';
 
       form.situacao.value = a.matriculado ? 'matriculado' : 'nao_matriculado';
-      ['nome', 'idade', 'serie'].forEach(c => marcarErro(c, 'erro-' + c, ''));
+      ['nome', 'dataNascimento', 'serie'].forEach(c => marcarErro(c, 'erro-' + c, ''));
     }
 
     function validar() {
-      const idade = Number($('idade').value);
+      const dataNasc = $('dataNascimento').value;
       const okNome = marcarErro('nome', 'erro-nome', $('nome').value.trim().length < 3 ? 'Informe o nome completo.' : '');
-      const okIdade = marcarErro('idade', 'erro-idade',
-        (!$('idade').value || idade < 5 || idade > 100) ? 'Idade entre 5 e 100.' : '');
+
+      let erroData = '';
+      if (dataNasc) {
+        const idade = calcularIdade(dataNasc);
+        if (idade < 5 || idade > 100) erroData = 'Idade deve estar entre 5 e 100 anos.';
+      } else if (!original || original.idade < 5 || original.idade > 100) {
+        erroData = 'Informe a data de nascimento.';
+      }
+      const okData = marcarErro('dataNascimento', 'erro-dataNascimento', erroData);
+
       const okSerie = marcarErro('serie', 'erro-serie', !$('serie').value ? 'Escolha a série.' : '');
-      return okNome && okIdade && okSerie;
+      return okNome && okData && okSerie;
     }
 
     // Carrega o aluno ao abrir a página
@@ -210,16 +228,22 @@
 
       botao.disabled = true;
       botao.textContent = 'Salvando...';
+      const dataNasc = $('dataNascimento').value || null;
       const dados = {
         nome: $('nome').value.trim(),
-        idade: Number($('idade').value),
+        idade: original?.idade || 0,
         serie: $('serie').value,
+        dataNascimento: dataNasc,
         matriculado: form.situacao.value === 'matriculado'
       };
       try {
         const r = await atualizarAluno(id, dados);
         if (r.ok) {
-          original = { ...original, ...dados };
+          original = {
+            ...original,
+            ...dados,
+            idade: dataNasc ? calcularIdade(dataNasc) : original.idade
+          };
           mostrarAviso('Alterações salvas com sucesso!', 'ok');
         } else {
           mostrarAviso(r.erro || 'Não foi possível salvar as alterações.', 'falha');
